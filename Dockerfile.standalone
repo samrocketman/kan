@@ -1,0 +1,125 @@
+# Multi-stage Dockerfile: self-contained image with optional migration binary.
+# Build context MUST be the kan directory (the one with package.json, apps/, packages/, scripts/).
+# Example:  cd kan  &&  docker build -f Dockerfile.standalone .
+#
+# Deno cannot compile this stack (Node/Next.js/Drizzle). This image uses:
+# - Node for the Next.js standalone server
+# - Bun to compile the migration runner into a single binary (optional)
+# - No pnpm in the final image
+
+ARG NODE_VERSION=20
+ARG APP_DIRNAME=web
+ARG PROJECT=@kan/web
+
+# -----------------------------------------------------------------------------
+# 1. Alpine base with build deps
+# -----------------------------------------------------------------------------
+FROM node:${NODE_VERSION}-alpine AS alpine
+RUN apk update && \
+    apk add --no-cache --virtual .build-deps libc6-compat python3 make g++ && \
+    rm -rf /var/cache/apk/* /tmp/* || true
+
+FROM alpine AS base
+RUN corepack enable
+RUN npm install turbo@2.3.1 --global
+RUN pnpm config set store-dir ~/.pnpm-store
+
+# -----------------------------------------------------------------------------
+# 2. Prune monorepo for @kan/web + @kan/db
+# -----------------------------------------------------------------------------
+FROM base AS pruner
+ARG PROJECT
+RUN apk add --no-cache git
+
+WORKDIR /app
+COPY . .
+
+RUN git fetch --tags --unshallow 2>/dev/null || git fetch --tags 2>/dev/null || true && \
+    AUTO_VERSION=$(git describe --tags --always --long 2>/dev/null | \
+    sed -E 's/^v?([0-9]+\.[0-9]+\.[0-9]+)-[0-9]+-g([a-f0-9]{7}).*/\1+\2/' | \
+    sed 's/^v//' || \
+    git rev-parse --short HEAD 2>/dev/null | head -c 7 || \
+    echo "unknown") && \
+    echo "$AUTO_VERSION" > /app/AUTO_VERSION
+
+RUN turbo prune --scope=${PROJECT} --scope=@kan/db --docker
+
+# -----------------------------------------------------------------------------
+# 3. Build Next.js (standalone) and install deps for migration script
+# -----------------------------------------------------------------------------
+FROM base AS builder
+ARG PROJECT
+ARG APP_VERSION
+
+WORKDIR /app
+
+COPY --from=pruner /app/out/pnpm-lock.yaml ./pnpm-lock.yaml
+COPY --from=pruner /app/out/pnpm-workspace.yaml ./pnpm-workspace.yaml
+COPY --from=pruner /app/out/json/ .
+COPY --from=pruner /app/AUTO_VERSION /tmp/AUTO_VERSION
+
+ENV CI=true
+ENV NEXT_PUBLIC_USE_STANDALONE_OUTPUT=true
+
+RUN --mount=type=cache,id=pnpm,target=~/.pnpm-store pnpm install --frozen-lockfile
+
+COPY --from=pruner /app/out/full/ .
+
+RUN VERSION="${APP_VERSION:-$(cat /tmp/AUTO_VERSION 2>/dev/null | tr -d '\n\r' || echo 'unknown')}" && \
+    NEXT_PUBLIC_APP_VERSION="$VERSION" pnpm build --filter=${PROJECT}
+
+# Prepare standalone layout (Next.js puts server + static in .next/standalone)
+RUN mkdir -p apps/web/.next/standalone/.next && \
+    cp -r apps/web/public apps/web/.next/standalone/ 2>/dev/null || true && \
+    cp -r apps/web/.next/static apps/web/.next/standalone/.next/ 2>/dev/null || true
+# Ensure public exists so runner COPY never fails (project may have no public/)
+RUN mkdir -p apps/web/public
+
+# -----------------------------------------------------------------------------
+# 4. Build migration binary with Bun (self-contained executable)
+# -----------------------------------------------------------------------------
+FROM oven/bun:1-alpine AS migrate-builder
+WORKDIR /app
+
+# scripts/ is not in turbo prune output; get from pruner (full context)
+COPY --from=pruner /app/scripts/migrate.mts ./
+# Install deps so Bun can bundle them into the binary
+RUN bun add drizzle-orm pg
+RUN bun build ./migrate.mts --compile --outfile /app/kan-migrate
+
+# -----------------------------------------------------------------------------
+# 5. Final image: Node + standalone server + migration binary, no pnpm
+# -----------------------------------------------------------------------------
+FROM node:${NODE_VERSION}-alpine AS runner
+ARG APP_DIRNAME
+
+RUN addgroup --system --gid 1001 nodejs && \
+    adduser --system --uid 1001 nextjs
+
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV MIGRATIONS_FOLDER=/app/migrations
+
+# Standalone Next.js server
+COPY --from=builder --chown=nextjs:nodejs /app/apps/web/.next/standalone ./standalone
+COPY --from=builder --chown=nextjs:nodejs /app/apps/web/.next/static ./standalone/apps/web/.next/static
+COPY --from=builder --chown=nextjs:nodejs /app/apps/web/public ./standalone/apps/web/public
+
+# Migration binary + migrations (read at runtime via MIGRATIONS_FOLDER)
+COPY --from=migrate-builder /app/kan-migrate /app/kan-migrate
+COPY --from=builder --chown=nextjs:nodejs /app/packages/db/migrations ./migrations
+
+# Entrypoint: from build context (turbo prune does not include scripts/ in out/full/)
+# Build context must be the kan directory so scripts/ exists. Run: docker build -f Dockerfile.standalone .
+COPY scripts/entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh /app/kan-migrate && chown nextjs:nodejs /app/kan-migrate /app/entrypoint.sh
+
+USER nextjs
+
+ARG PORT=3000
+ENV PORT=${PORT}
+EXPOSE ${PORT}
+
+ENTRYPOINT ["/app/entrypoint.sh"]
+CMD []
