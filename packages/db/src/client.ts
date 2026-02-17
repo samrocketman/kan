@@ -1,3 +1,4 @@
+import path from "path";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { PGlite } from "@electric-sql/pglite";
 import { uuid_ossp } from "@electric-sql/pglite/contrib/uuid_ossp";
@@ -12,6 +13,14 @@ export type dbClient = NodePgDatabase<typeof schema> & {
   $client: Pool;
 };
 
+/** Resolve migrations folder: env MIGRATIONS_FOLDER (e.g. in Docker) or repo-relative path for local dev */
+function getMigrationsFolder(): string {
+  if (process.env.MIGRATIONS_FOLDER) {
+    return process.env.MIGRATIONS_FOLDER;
+  }
+  return path.resolve(import.meta.dirname ?? __dirname, "../migrations");
+}
+
 export const createDrizzleClient = (): dbClient => {
   const connectionString = process.env.POSTGRES_URL;
 
@@ -24,7 +33,8 @@ export const createDrizzleClient = (): dbClient => {
     });
     const db = drizzlePgLite(client, { schema });
 
-    migrate(db, { migrationsFolder: "../../packages/db/migrations" });
+    const migrationsFolder = getMigrationsFolder();
+    migrate(db, { migrationsFolder });
 
     return db as unknown as dbClient;
   }

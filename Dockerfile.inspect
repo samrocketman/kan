@@ -1,0 +1,5 @@
+FROM kan:standalone AS builder
+
+FROM debian:bookworm
+
+COPY --from=builder /app /app

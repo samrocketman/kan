@@ -1,25 +1,23 @@
-# Multi-stage Dockerfile: self-contained image with optional migration binary.
+# Multi-stage Dockerfile: self-contained image with two binaries (kan + kan-migrate).
 # Build context MUST be the kan directory (the one with package.json, apps/, packages/, scripts/).
 # Example:  cd kan  &&  docker build -f Dockerfile.standalone .
 #
-# Deno cannot compile this stack (Node/Next.js/Drizzle). This image uses:
-# - Node for the Next.js standalone server
-# - Bun to compile the migration runner into a single binary (optional)
-# - No pnpm in the final image
+# Default build (last stage): Google distroless with only kan + kan-migrate + asset dirs.
+# Optional:  --target runner  for Debian + entrypoint script (migrate | start).
+# Uses Debian (glibc) + Bun compile; Deno cannot compile Node.js.
 
 ARG NODE_VERSION=20
 ARG APP_DIRNAME=web
 ARG PROJECT=@kan/web
 
 # -----------------------------------------------------------------------------
-# 1. Alpine base with build deps
+# 1. Debian base with build deps (glibc, gcc)
 # -----------------------------------------------------------------------------
-FROM node:${NODE_VERSION}-alpine AS alpine
-RUN apk update && \
-    apk add --no-cache --virtual .build-deps libc6-compat python3 make g++ && \
-    rm -rf /var/cache/apk/* /tmp/* || true
+FROM node:${NODE_VERSION}-bookworm-slim AS base
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential python3 git && \
+    rm -rf /var/lib/apt/lists/* /tmp/*
 
-FROM alpine AS base
 RUN corepack enable
 RUN npm install turbo@2.3.1 --global
 RUN pnpm config set store-dir ~/.pnpm-store
@@ -29,7 +27,6 @@ RUN pnpm config set store-dir ~/.pnpm-store
 # -----------------------------------------------------------------------------
 FROM base AS pruner
 ARG PROJECT
-RUN apk add --no-cache git
 
 WORKDIR /app
 COPY . .
@@ -76,9 +73,9 @@ RUN mkdir -p apps/web/.next/standalone/.next && \
 RUN mkdir -p apps/web/public
 
 # -----------------------------------------------------------------------------
-# 4. Build migration binary with Bun (self-contained executable)
+# 4. Build migration binary with Bun (self-contained executable, glibc)
 # -----------------------------------------------------------------------------
-FROM oven/bun:1-alpine AS migrate-builder
+FROM oven/bun:1-debian AS migrate-builder
 WORKDIR /app
 
 # scripts/ is not in turbo prune output; get from pruner (full context)
@@ -88,30 +85,42 @@ RUN bun add drizzle-orm pg
 RUN bun build ./migrate.mts --compile --outfile /app/kan-migrate
 
 # -----------------------------------------------------------------------------
-# 5. Final image: Node + standalone server + migration binary, no pnpm
+# 5. Build kan binary from Next.js standalone server (Bun compile; Deno cannot compile Node)
 # -----------------------------------------------------------------------------
-FROM node:${NODE_VERSION}-alpine AS runner
+FROM oven/bun:1-debian AS kan-builder
+WORKDIR /app
+
+# Full standalone layout so server.js can resolve node_modules and we have .next/server
+COPY --from=builder /app/apps/web/.next/standalone ./standalone
+COPY --from=builder /app/apps/web/.next/static ./standalone/apps/web/.next/static
+COPY --from=builder /app/apps/web/.next/server ./standalone/apps/web/.next/server
+COPY --from=builder /app/apps/web/public ./standalone/apps/web/public
+
+WORKDIR /app/standalone
+# Produce static kan binary into standalone tree so one COPY gives full layout
+RUN bun build apps/web/server.js --compile --outfile /app/standalone/apps/web/kan
+
+# -----------------------------------------------------------------------------
+# 6. (Optional) Debian runner with shell + entrypoint script (migrate | start)
+#    Build with:  docker build --target runner -f Dockerfile.standalone .
+# -----------------------------------------------------------------------------
+FROM node:${NODE_VERSION}-bookworm-slim AS runner
 ARG APP_DIRNAME
 
-RUN addgroup --system --gid 1001 nodejs && \
-    adduser --system --uid 1001 nextjs
+RUN groupadd --system --gid 1001 nodejs && \
+    useradd --system --uid 1001 --gid nodejs nextjs
 
 WORKDIR /app
 
 ENV NODE_ENV=production
 ENV MIGRATIONS_FOLDER=/app/migrations
 
-# Standalone Next.js server
 COPY --from=builder --chown=nextjs:nodejs /app/apps/web/.next/standalone ./standalone
 COPY --from=builder --chown=nextjs:nodejs /app/apps/web/.next/static ./standalone/apps/web/.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/apps/web/public ./standalone/apps/web/public
-
-# Migration binary + migrations (read at runtime via MIGRATIONS_FOLDER)
 COPY --from=migrate-builder /app/kan-migrate /app/kan-migrate
 COPY --from=builder --chown=nextjs:nodejs /app/packages/db/migrations ./migrations
 
-# Entrypoint: from build context (turbo prune does not include scripts/ in out/full/)
-# Build context must be the kan directory so scripts/ exists. Run: docker build -f Dockerfile.standalone .
 COPY scripts/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh /app/kan-migrate && chown nextjs:nodejs /app/kan-migrate /app/entrypoint.sh
 
@@ -123,3 +132,27 @@ EXPOSE ${PORT}
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD []
+
+# -----------------------------------------------------------------------------
+# 7. Final image (default): Google distroless, two binaries (kan + kan-migrate) + assets
+# -----------------------------------------------------------------------------
+FROM gcr.io/distroless/base-debian12:nonroot AS runner-distroless
+# nonroot uid/gid 65532:65532
+
+WORKDIR /app/standalone/apps/web
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV MIGRATIONS_FOLDER=/app/migrations
+
+# Two binaries: kan (web server), kan-migrate (migrations)
+COPY --from=kan-builder --chown=nonroot:nonroot /app/standalone/ /app/standalone/
+COPY --from=migrate-builder --chown=nonroot:nonroot /app/kan-migrate /app/kan-migrate
+
+# Migrations (for kan-migrate and for app when using PGLite)
+COPY --from=builder --chown=nonroot:nonroot /app/packages/db/migrations /app/migrations
+
+EXPOSE 3000
+
+# cwd=/app/standalone/apps/web so kan finds .next/static, .next/server, public.
+# To run migrations:  docker run --env POSTGRES_URL=... <image> /app/kan-migrate
+CMD ["/app/standalone/apps/web/kan"]
